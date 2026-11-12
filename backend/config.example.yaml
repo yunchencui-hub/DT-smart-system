@@ -50,8 +50,13 @@ anomaly:
   cooldown_min: 60             # at most one check-in per hour (no nagging)
   night_start: "23:00"
   night_end: "06:30"
+  trip_limit_min: 10.4          # night: moving longer than her longest normal toilet trip x 1.2 = possible wandering (tuned on CASAS Aruba)
+  trip_rule_hours: [1, 5]       # ... checked from 01:00 to 05:00, her core sleep (CASAS Aruba Sleeping labels, tuned)
+  trip_feature: true            # the forest also gets the stretch length as an input (tuned)
+  contamination: 0.005          # forest: share of windows it may call unusual (tuned)
 
 weather:
+  enabled: false               # off since 12 Nov 2026: not needed for the night-wandering focus
   poll_every_min: 30
   hot_day_c: 25                # max temperature that triggers an extra water reminder
   hot_day_reminder_time: "14:00"

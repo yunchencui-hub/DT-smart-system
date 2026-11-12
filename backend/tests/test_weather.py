@@ -17,6 +17,7 @@ def test_parse_open_meteo_answer():
 
 def test_hot_day_adds_an_extra_water_reminder(cfg, conn):
     cfg["reminders"] = []
+    cfg["weather"]["enabled"] = True
     now = datetime(2026, 10, 1, 14, 5).timestamp()
     db.insert_weather(conn, now - 600, *weather.parse(SAMPLE), SAMPLE)
     db.insert_telemetry(conn, "robin-test", now, {"boot": 1, "seq": 1, "ms": 999999, "n": 20, "pir": 1,
@@ -34,3 +35,15 @@ def test_mild_day_adds_nothing(cfg, conn):
     brain = Brain(cfg, conn, FakeRobot(), FakeNotifier())
     brain.tick(now)
     assert brain.extra_reminders == []
+
+
+def test_weather_switched_off_adds_nothing_even_on_a_hot_day(cfg, conn):
+    cfg["reminders"] = []
+    assert cfg["weather"]["enabled"] is False          # the default since 12 Nov 2026
+    now = datetime(2026, 10, 1, 14, 5).timestamp()
+    db.insert_weather(conn, now - 600, *weather.parse(SAMPLE), SAMPLE)
+    db.insert_telemetry(conn, "robin-test", now, {"boot": 1, "seq": 1, "ms": 999999, "n": 20, "pir": 1,
+                                                  "edges": 1, "high_ms": 800, "light": 600})
+    brain = Brain(cfg, conn, FakeRobot(), FakeNotifier())
+    brain.tick(now)
+    assert not any(cmd.startswith("say 5") for cmd in brain.robot.sent)

@@ -173,6 +173,15 @@ def last_motion_ts(conn, device: str) -> float | None:
     return row["t"] if row else None
 
 
+def motion_ts_since(conn, device: str, since_ts: float) -> list[float]:
+    """Times of real movement since since_ts, oldest first (for the night trip rule)."""
+    rows = conn.execute(
+        "SELECT ts FROM telemetry WHERE device=? AND ts>=? AND (pir=1 OR edges>0) AND dev_ms>=60000 ORDER BY ts",
+        (device, since_ts),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
 def button_events_since(conn, device: str, since_ts: float) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT ts_event, value FROM events WHERE device=? AND type='button' AND ts_event>=?"

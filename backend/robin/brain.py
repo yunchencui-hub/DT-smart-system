@@ -25,7 +25,7 @@ from .processing import clean, features_for_window, load_telemetry
 
 log = logging.getLogger(__name__)
 
-TRACK_THANKS, TRACK_CALLING_HELP, TRACK_REPEAT, TRACK_MAYBE_LATER = 9, 10, 11, 13
+TRACK_THANKS, TRACK_CALLING_HELP, TRACK_REPEAT, TRACK_NO_PROBLEM = 9, 10, 11, 13
 TRACK_CHECKIN_DAY, TRACK_CHECKIN_NIGHT, TRACK_HOT_DAY = 7, 8, 5
 
 
@@ -158,6 +158,8 @@ class Brain:
 
     # ------------------------------------------------------------------ 5. weather context
     def _weather(self, now: float) -> None:
+        if not self.cfg["weather"].get("enabled", False):
+            return
         row = db.latest_weather(self.conn)
         today = self.local(now).strftime("%Y-%m-%d")
         if row is None or row["temp_max_c"] is None or ("weather", today) in self.fired:
@@ -181,19 +183,25 @@ class Brain:
             return
         window_min = a["window_min"]
         rows = clean(load_telemetry(self.conn, self.device, now - window_min * 60 - 5, now))
+        trip_limit = getattr(self.model, "trip_limit_min", None) or float(a.get("trip_limit_min", 10.4))
+        recent = db.motion_ts_since(self.conn, self.device, now - 3 * 3600)   # for the night trip rule
         feats = features_for_window(rows, now, window_min, db.last_motion_ts(self.conn, self.device),
-                                    clock_offset_s=self.offset)
+                                    clock_offset_s=self.offset, recent_motion_ts=recent,
+                                    trip_limit_min=trip_limit)
         if feats is None:
             return  # not enough data (robot offline or just booted); the health check covers that
         row = feats.iloc[0]
         score = float(self.model.score(feats)[0])
         inactive = bool(self.model.inactive(feats)[0])
-        anomaly = score < 0 or inactive
-        features = {k: round(float(row[k]), 4) for k in ("motion_ratio", "motion_rate", "light", "quiet_min", "hour")}
+        wandering = bool(self.model.wandering(feats)[0])
+        anomaly = score < 0 or inactive or wandering
+        features = {k: round(float(row[k]), 4)
+                    for k in ("motion_ratio", "motion_rate", "light", "quiet_min", "bout_min", "hour")}
         db.insert_score(self.conn, self.device, now, window_min, score, inactive, anomaly, features)
-        log.info("check %02d:%02d  score %+.3f%s  movement %.0f%%  light %.0f%%  quiet %.0f min",
+        log.info("check %02d:%02d  score %+.3f%s%s  movement %.0f%%  light %.0f%%  quiet %.0f min  moving %.0f min",
                  self.local(now).hour, self.local(now).minute, score, "  INACTIVE" if inactive else "",
-                 row["motion_ratio"] * 100, row["light"], row["quiet_min"])
+                 "  WANDERING?" if wandering else "",
+                 row["motion_ratio"] * 100, row["light"], row["quiet_min"], row["bout_min"])
         if not anomaly:
             return
         busy = self.active is not None and self.active.kind == "checkin"
@@ -202,7 +210,8 @@ class Brain:
         self.last_checkin = now
         night = self.is_night(now)
         explanation = self.model.explain(row)
-        self.log("anomaly", {"score": round(score, 3), "inactive": inactive, "why": explanation}, now)
+        self.log("anomaly", {"score": round(score, 3), "inactive": inactive, "wandering": wandering,
+                             "why": explanation}, now)
         self.queue.insert(0, Conversation(
             name="night check-in" if night else "check-in", kind="checkin",
             track=TRACK_CHECKIN_NIGHT if night else TRACK_CHECKIN_DAY, ask=True, alert_on_no=True,
@@ -280,9 +289,9 @@ class Brain:
             self._finish(c, now, "no", "alert", f"'{c.name}': answered NO. {c.detail}".strip(),
                          after_track=TRACK_CALLING_HELP)
         else:
-            self.say(TRACK_MAYBE_LATER)
+            self.say(TRACK_NO_PROBLEM)
             self._finish(c, now, "no", "info", f"'{c.name}': answered no (not urgent).",
-                         after_track=TRACK_MAYBE_LATER)
+                         after_track=TRACK_NO_PROBLEM)
 
     def _finish(self, c: Conversation, now: float, outcome: str, level: str | None, message: str,
                 after_track: int | None = None) -> None:

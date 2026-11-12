@@ -118,7 +118,7 @@ Watch the data: install **MQTT Explorer** (<https://mqtt-explorer.com>, easiest)
 - **ntfy:** install the *ntfy* app (Android/iOS) and subscribe to a long random topic, e.g. `robin-yourname-7f3kq29x`. Put it in `config.yaml → caregiver.ntfy_topic`. Test from any terminal: `curl -d "Hello from Robin" ntfy.sh/robin-yourname-7f3kq29x`.
 - **DB Browser for SQLite** (<https://sqlitebrowser.org>) to look inside `backend/data/robin.db`.
 - **VS Code** with the Python extension, for reading and changing the code.
-- **Voices:** the MP3s are already in `audio/en` and `audio/nl`. To change a sentence: edit `audio/tracks.yaml`, `pip install piper-tts`, then `python audio/make_audio.py --lang en` (needs ffmpeg for MP3, otherwise it writes WAV, which the module also plays).
+- **Voices:** the MP3s are already in `audio/en` and `audio/nl`. To change a sentence: edit `audio/tracks.yaml`, `pip install piper-tts imageio-ffmpeg` (a bundled ffmpeg, nothing else to install), then `python audio/make_audio.py --lang en` and `--lang nl`. The voice, pitch and loudness are set in the `voice:` block at the top of `tracks.yaml`.
 
 ## Daily commands (cheat sheet)
 | I want to... | Command (in `backend/`, venv active) |

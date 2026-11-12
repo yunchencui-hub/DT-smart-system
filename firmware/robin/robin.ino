@@ -34,7 +34,7 @@
 #include "voice.h"
 #include "face.h"
 
-#define FIRMWARE_VERSION "1.0.1"  // 1.0.1: voice.h asks for "/01*MP3" (the module ignores "/01*")
+#define FIRMWARE_VERSION "1.0.2"  // 1.0.2: waits up to 15 s for an IP (phone hotspots are slow). 1.0.1: voice.h asks for "/01*MP3" (the module ignores "/01*")
 
 // ---------- Pins ----------
 const uint8_t PIN_LIGHT   = A0;  // LDR voltage divider: brighter room -> higher value
@@ -49,6 +49,7 @@ const unsigned long PUBLISH_MS       = 2000;  // telemetry period
 const int           PIR_THRESHOLD    = 400;   // 0-1023: PIR HIGH (3.3 V) reads ~675, LOW ~0
 const unsigned long DEBOUNCE_MS      = 40;    // button contacts bounce for a few ms
 const unsigned long RECONNECT_MS     = 5000;  // wait between reconnect attempts
+const unsigned long DHCP_WAIT_MS     = 15000; // after joining WiFi, wait this long for an IP address
 const unsigned long LINK_CHECK_MS    = 1000;  // how often we ask "are we still online?"
 const unsigned long KEEPALIVE_MS     = 15000; // broker declares us dead after ~1.5x this
 const uint8_t       DEFAULT_VOLUME   = 30;    // 0-30, max. Pops/crackle or resets while talking? Go lower (docs/04: <= 22)
@@ -201,14 +202,21 @@ void keepConnected(unsigned long now) {
       return;
     }
 
-    // Connected is not enough: right after joining, the board can still report 0.0.0.0
-    // (no address from the router yet), and then MQTT can't connect. Try again later.
+    // Connected is not enough: right after joining, the board still has 0.0.0.0 until the
+    // router (or phone hotspot, which can be slow) hands out an address (DHCP). So WAIT for it,
+    // instead of giving up at once (1.0.1 gave up at once and looped forever on a phone hotspot).
     IPAddress ip = WiFi.localIP();
+    start = millis();
+    while (ip == IPAddress(0, 0, 0, 0) && millis() - start < DHCP_WAIT_MS) {
+      delay(250);
+      ip = WiFi.localIP();
+    }
     Serial.print(F("[wifi] connected, IP "));
     Serial.println(ip);
     if (ip == IPAddress(0, 0, 0, 0)) {
-      Serial.println(F("[wifi] no valid IP, will retry"));
+      Serial.println(F("[wifi] no address from the router/hotspot after 15 s, resetting WiFi, will retry"));
       WiFi.disconnect();
+      WiFi.end();   // a clean restart of the WiFi chip; a plain disconnect could leave it stuck at 0.0.0.0
       return;
     }
   }

@@ -67,3 +67,21 @@ def test_split_keeps_last_day_for_testing():
     train, test = split_by_day(windows, test_days=1)
     assert len(train) + len(test) == len(windows)
     assert train["window_start"].max() < test["window_start"].min()
+
+
+def test_dark_night_injection_changes_movement_but_keeps_the_real_light():
+    windows = normal_days()
+    train, test = windows.iloc[: 5 * 144], windows.iloc[5 * 144:]
+    injected = inject_anomalies(train, test, HourlyBaseline().fit(train))
+    dark, lit = injected["night_dark"], injected["night_activity"]
+    night_test = test[test["hour"].isin({0, 1, 2, 3, 4, 5})]
+    assert len(dark) == len(lit) == len(night_test)
+    assert (dark["light"].to_numpy() == night_test["light"].to_numpy()).all()      # light untouched
+    assert (dark["motion_ratio"] == lit["motion_ratio"]).all()                       # same movement
+    assert (lit["light"] > night_test["light"].to_numpy()).all()                    # the lit variant switches a lamp on
+    model = AnomalyModel("iforest", contamination=0.01).fit(train)
+    # Found 12 Nov 2026: in a home where light changes, the forest alone misses most dark wandering
+    # (light looks normal for the night, only the movement z-score is odd). The night rule catches it.
+    assert (model.score(dark) < 0).mean() < 0.5
+    assert model.baseline.night_movement(dark).mean() > 0.9
+    assert model.baseline.night_movement(night_test).mean() < 0.05     # normal nights stay quiet

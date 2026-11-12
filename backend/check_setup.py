@@ -70,7 +70,8 @@ try:
                      "database": str(resolve(cfg, cfg["database"])),
                      "model": str(model_file(cfg)),
                      "durations": resolve(cfg, cfg["audio"]["durations_file"]).exists(),
-                     "location": [cfg["location"]["latitude"], cfg["location"]["longitude"]]}
+                     "location": [cfg["location"]["latitude"], cfg["location"]["longitude"]],
+                     "weather": bool(cfg.get("weather", {}).get("enabled", False))}
 except Exception as e:
     out["config_error"] = f"{type(e).__name__}: {e}"
 model = Path(out.get("config", {}).get("model", "-"))
@@ -335,7 +336,9 @@ def venv_is_active(venv_python: Path) -> bool:
 def ide_installs() -> list[tuple[Path, Path]]:
     """(IDE folder, folder that holds resources/app) for every Arduino IDE 2 found."""
     if WINDOWS:
-        roots = [Path(os.environ.get("LOCALAPPDATA", HOME / "AppData/Local")) / "Programs/Arduino IDE",
+        programs = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData/Local")) / "Programs"
+        roots = [programs / "Arduino IDE",
+                 programs / "arduino-ide",  # the "only for me" installer uses this name (seen on IDE 2.3.10)
                  Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Arduino IDE"]
         return [(r, r) for r in roots if (r / "Arduino IDE.exe").exists()]
     if MAC:
@@ -846,9 +849,13 @@ def check_extras(r: Report, probe: dict) -> None:
                           "anyone who guesses it reads the alerts", "use something like robin-yourname-7f3kq29x", "D")
         else:
             r.add("OK", f"ntfy topic set ({c['ntfy_len']} characters, not shown)")
-        for name, url in (("ntfy server", c["ntfy_server"]),
-                          ("weather API (Open-Meteo)", "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
-                           "&current=temperature_2m" % tuple(c["location"]))):
+        urls = [("ntfy server", c["ntfy_server"])]
+        if c.get("weather"):
+            urls.append(("weather API (Open-Meteo)", "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+                         "&current=temperature_2m" % tuple(c["location"])))
+        else:
+            r.add("INFO", "weather API switched off in config.yaml (weather.enabled: false), not checked")
+        for name, url in urls:
             error = reachable(url)
             r.add("OK" if not error else "WARN",
                   f"{name} reachable" if not error else f"{name} not reachable right now: {error}",

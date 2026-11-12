@@ -25,8 +25,12 @@ DEFAULTS: dict[str, Any] = {
         "cooldown_min": 60,
         "night_start": "23:00",
         "night_end": "06:30",
+        "trip_limit_min": 10.4,     # night trip rule: longest Aruba night trip x 1.2 (chosen by `python -m robin tune`)
+        "trip_rule_hours": [1, 5],  # ... only from 01:00 to 05:00 (her core sleep; tune: 0.3 vs 2.7 false nights/month)
+        "trip_feature": True,       # the forest also gets the stretch length (tune: catches more at every setting)
+        "contamination": 0.005,     # forest: expected share of unusual windows (tune: 0.6 extra false nights/month)
     },
-    "weather": {"poll_every_min": 30, "hot_day_c": 25, "hot_day_reminder_time": "14:00"},
+    "weather": {"enabled": False, "poll_every_min": 30, "hot_day_c": 25, "hot_day_reminder_time": "14:00"},
     "offline_alert_min": 5,
 }
 
@@ -71,9 +75,11 @@ def model_file(cfg: dict) -> Path:
 
 
 def report_dir(cfg: dict) -> Path:
-    """reports/ for a real robot; reports/<device>/ for the simulator, so dry runs never mix with your evidence."""
+    """reports/ for a real robot; reports/<device>/ for the simulator and open datasets (casas-…),
+    so dry runs and open data never overwrite your robot's evidence."""
     device = str(cfg["device_id"])
-    return resolve(cfg, f"reports/{_file_safe(device)}" if device.startswith("sim") else "reports")
+    own_folder = device.startswith(("sim", "casas"))
+    return resolve(cfg, f"reports/{_file_safe(device)}" if own_folder else "reports")
 
 
 def topic(cfg: dict, leaf: str, device: str | None = None) -> str:
