@@ -74,6 +74,8 @@ def main() -> None:
 
     p = sub.add_parser("report")
     p.add_argument("--hours", type=float, default=24)
+    p.add_argument("--since", help='start of a fixed period, local time "YYYY-MM-DD HH:MM" (TEST-04 read-out)')
+    p.add_argument("--until", help='end of that period, local time "YYYY-MM-DD HH:MM" (default: now)')
 
     p = sub.add_parser("cmd")
     p.add_argument("text")
@@ -158,7 +160,7 @@ def main() -> None:
             tools.latency(cfg, args.count, args.interval)
         elif args.command == "report":
             from . import tools
-            tools.report(cfg, args.hours)
+            tools.report(cfg, args.hours, args.since, args.until)
         elif args.command == "cmd":
             from . import tools
             tools.send_command(cfg, args.text)
