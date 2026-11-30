@@ -35,7 +35,7 @@
 #include "voice.h"
 #include "face.h"
 
-#define FIRMWARE_VERSION "1.0.3"  // 1.0.3: boot id = EEPROM counter (a random id repeated, so the backend dropped every message). 1.0.2: waits up to 15 s for an IP (phone hotspots are slow). 1.0.1: voice.h asks for "/01*MP3" (the module ignores "/01*")
+#define FIRMWARE_VERSION "1.0.4"  // 1.0.4: buttons via pin interrupt (a press during the WiFi reconnect wait was lost) + check mark also while offline. 1.0.3: boot id = EEPROM counter (a random id repeated, so the backend dropped every message). 1.0.2: waits up to 15 s for an IP (phone hotspots are slow). 1.0.1: voice.h asks for "/01*MP3" (the module ignores "/01*")
 
 // ---------- Pins ----------
 const uint8_t PIN_LIGHT   = A0;  // LDR voltage divider: brighter room -> higher value
@@ -91,18 +91,24 @@ unsigned long overlayUntil = 0, nextBlink = 0;
 bool askAfterTalk = false;
 
 // ---------- Buttons ----------
+// Presses are caught by a pin interrupt, not by polling in loop(): WiFi.begin(), mqtt.connect() and
+// the reconnect waits block loop() for up to ~20 s while the WiFi is gone, and a polled press in that
+// time was never seen (TEST-06, 1 Dec 2026). The interrupt runs even inside those library calls.
 struct Button {
   uint8_t pin;
   const char *name;
   Mood feedback;
-  bool stable;
-  bool lastRaw;
-  unsigned long changedAt;
 };
 Button buttons[] = {
-  {PIN_BTN_YES, "yes", YES, HIGH, HIGH, 0},
-  {PIN_BTN_NO,  "no",  NO,  HIGH, HIGH, 0},
+  {PIN_BTN_YES, "yes", YES},
+  {PIN_BTN_NO,  "no",  NO},
 };
+const uint8_t BTN_COUNT = 2;
+const uint8_t PRESS_SLOTS = 4;                     // presses kept per button until loop() handles them
+volatile unsigned long btnEdgeAt[BTN_COUNT] = {0, 0};   // time of the last edge (any direction)
+volatile bool btnDown[BTN_COUNT] = {false, false};      // debounced state as the interrupt sees it
+volatile unsigned long btnPressAt[BTN_COUNT][PRESS_SLOTS];
+volatile uint8_t btnPressCount[BTN_COUNT] = {0, 0};
 
 // ---------- Offline event queue (ring buffer) ----------
 struct PendingEvent {
@@ -135,6 +141,20 @@ unsigned long nextBootId() {
   return n;
 }
 
+// Button interrupt (CHANGE). Contacts bounce: one press gives a burst of edges a few ms apart.
+// Only the FIRST edge after a quiet spell of DEBOUNCE_MS is a real change, and real changes
+// alternate down, up, down... so we flip btnDown on each one and record the time of every "down".
+void onButtonEdge(uint8_t i) {
+  unsigned long t = millis();
+  if (t - btnEdgeAt[i] >= DEBOUNCE_MS) {
+    btnDown[i] = !btnDown[i];
+    if (btnDown[i] && btnPressCount[i] < PRESS_SLOTS) btnPressAt[i][btnPressCount[i]++] = t;
+  }
+  btnEdgeAt[i] = t;
+}
+void onYesEdge() { onButtonEdge(0); }
+void onNoEdge()  { onButtonEdge(1); }
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -142,6 +162,8 @@ void setup() {
 
   pinMode(PIN_BTN_YES, INPUT_PULLUP);
   pinMode(PIN_BTN_NO, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_BTN_YES), onYesEdge, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_BTN_NO), onNoEdge, CHANGE);
 
   randomSeed(analogRead(A2) ^ micros());   // still used for the face's blink timing
   bootId = nextBootId();
@@ -184,7 +206,7 @@ void loop() {
     lastSample = now;
     sampleSensors();
   }
-  readButtons(now);
+  handleButtons();
   if (now - lastPublish >= PUBLISH_MS) {
     lastPublish = now;
     publishTelemetry();
@@ -215,7 +237,7 @@ void keepConnected(unsigned long now) {
     // (buttons, faces and telemetry), so it only happens while Robin is offline anyway.
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
-      delay(500);
+      waitHandlingButtons(500);
     }
     if (WiFi.status() != WL_CONNECTED) {
       Serial.println(F("[wifi] failed, will retry"));
@@ -228,7 +250,7 @@ void keepConnected(unsigned long now) {
     IPAddress ip = WiFi.localIP();
     start = millis();
     while (ip == IPAddress(0, 0, 0, 0) && millis() - start < DHCP_WAIT_MS) {
-      delay(250);
+      waitHandlingButtons(250);
       ip = WiFi.localIP();
     }
     Serial.print(F("[wifi] connected, IP "));
@@ -419,36 +441,54 @@ void publishTelemetry() {
   lightSum = 0;
 }
 
-void readButtons(unsigned long now) {
-  for (Button &b : buttons) {
-    bool raw = digitalRead(b.pin);
-    if (raw != b.lastRaw) {
-      b.lastRaw = raw;
-      b.changedAt = now;
-    }
-    if (raw != b.stable && now - b.changedAt >= DEBOUNCE_MS) {
-      b.stable = raw;
-      if (b.stable == LOW) onButtonPressed(b);
-    }
+// Hands the presses the interrupt recorded to the rest of the program (event + face).
+void handleButtons() {
+  for (uint8_t i = 0; i < BTN_COUNT; i++) {
+    unsigned long times[PRESS_SLOTS];
+    uint8_t n;
+    noInterrupts();
+    n = btnPressCount[i];
+    for (uint8_t k = 0; k < n; k++) times[k] = btnPressAt[i][k];
+    btnPressCount[i] = 0;
+    // Resync: if a very short tap hid its release inside the bounce window, the flip-flop can
+    // stay "down". After 200 ms without edges the pin level is the truth.
+    bool level = (digitalRead(buttons[i].pin) == LOW);
+    if (millis() - btnEdgeAt[i] > 200 && btnDown[i] != level) btnDown[i] = level;
+    interrupts();
+    for (uint8_t k = 0; k < n; k++) onButtonPressed(buttons[i], times[k]);
   }
 }
 
-void onButtonPressed(Button &b) {
+// Used instead of delay() in the reconnect waits, so a press there gets its check mark at once.
+void waitHandlingButtons(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    handleButtons();
+    updateFace(millis());
+    delay(20);
+  }
+}
+
+void onButtonPressed(Button &b, unsigned long pressedAt) {
   Serial.print(F("[button] "));
   Serial.println(b.name);
-  showOverlay(b.feedback, 1500);  // instant local feedback: check mark or cross
+  showOverlay(b.feedback, 1500);  // instant local feedback: check mark or cross (also while offline)
   askAfterTalk = false;
   if (baseMood == ASK) baseMood = HAPPY;
-  sendEvent("button", b.name);
+  sendEventAt("button", b.name, pressedAt);  // the press time, not "now": loop() may have been blocked
 }
 
 // =====================================================================================
 // Events (QoS 1, queued while offline)
 // =====================================================================================
 void sendEvent(const char *type, const char *value) {
+  sendEventAt(type, value, millis());
+}
+
+void sendEventAt(const char *type, const char *value, unsigned long happenedAt) {
   PendingEvent e;
   e.eseq = ++eventSeq;
-  e.ms = millis();
+  e.ms = happenedAt;
   strncpy(e.type, type, sizeof(e.type) - 1);
   e.type[sizeof(e.type) - 1] = '\0';
   strncpy(e.value, value, sizeof(e.value) - 1);
@@ -493,9 +533,12 @@ void showOverlay(Mood mood, unsigned long ms) {
 
 void updateFace(unsigned long now) {
   Mood mood;
-  if (NETWORK_ENABLED && !online) {
+  bool overlayActive = overlayUntil != 0 && (long)(now - overlayUntil) < 0;
+  if (overlayActive && (overlayMood == YES || overlayMood == NO)) {
+    mood = overlayMood;   // a press always gets its check mark / cross, also while offline
+  } else if (NETWORK_ENABLED && !online) {
     mood = OFFLINE;
-  } else if (overlayUntil != 0 && (long)(now - overlayUntil) < 0) {
+  } else if (overlayActive) {
     mood = overlayMood;
   } else {
     if (overlayUntil != 0) {  // an overlay just ended
