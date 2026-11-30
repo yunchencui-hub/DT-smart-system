@@ -54,6 +54,10 @@ anomaly:
   trip_rule_hours: [1, 5]       # ... checked from 01:00 to 05:00, her core sleep (CASAS Aruba Sleeping labels, tuned)
   trip_feature: true            # the forest also gets the stretch length as an input (tuned)
   contamination: 0.005          # forest: share of windows it may call unusual (tuned)
+  night_detector: episodes      # at night: "episodes" = personal episode model (python -m robin personal); "windows" = old 10-min forest + trip rule
+  episode_model_path: models/episodes-{device}.joblib
+  episode_gap_s: 180            # pauses up to 3 min stay inside one movement episode
+  trip_rule: false              # true = also run the trip rule next to the episode model (4-5.5 check-ins per normal night)
 
 weather:
   enabled: false               # off since 12 Nov 2026: not needed for the night-wandering focus

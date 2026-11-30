@@ -90,3 +90,12 @@ def test_unplug_and_replug_are_written_down(conn, tmp_path):
     assert lines[1].startswith("2026-11-09 08:05:00  GAP") and "4 min 58 s (08:00:02 -> 08:05:00)" in lines[1]
     assert lines[2].startswith("2026-11-09 08:04:59  ROBOT STARTED") and "1.0.1" in lines[2]
     assert lines[3].startswith("2026-11-09 08:05:01  ROBOT ONLINE")
+
+
+def test_verdict_names_what_is_wrong():
+    good = {"messages": 1800, "reboots": 0, "loss_pct": 0.0, "coverage_pct": 100.0, "interval_max_s": 2.4,
+            "offline_msgs": 0, "rssi_median_dbm": -60.0}
+    assert hour_verdict(good) == "OK"
+    assert hour_verdict({"messages": 0}) == "CHECK: no data"
+    bad = hour_verdict({**good, "reboots": 1, "coverage_pct": 40.0, "interval_max_s": 1500.0})
+    assert bad.startswith("CHECK: robot restarted 1x") and "40.0%" in bad and "1500 s" in bad

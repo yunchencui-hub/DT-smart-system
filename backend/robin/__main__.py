@@ -13,6 +13,7 @@
     casas-peek    open dataset: show the stored movement between two clock times (TEST-09)
     casas-trips   open dataset: how long a normal night toilet trip lasts (-> anomaly.trip_limit_min)
     tune       sweep detectors and settings on held-out nights with planted wandering (criterion 2)
+    personal   train the personal episode model on Robin's own data (+ a little open data); old vs new
 """
 from __future__ import annotations
 
@@ -54,6 +55,7 @@ def main() -> None:
         p.add_argument("--check-every", type=float, help="DEMO: seconds between anomaly checks, e.g. 15")
         p.add_argument("--cooldown-min", type=float, help="DEMO: minutes between check-ins, e.g. 1")
         p.add_argument("--answer-timeout", type=float, help="DEMO: seconds to wait for a button, e.g. 20")
+        p.add_argument("--episode-model", help="DEMO: use (and learn into) this episode model file, not the real one")
 
     p = sub.add_parser("train")
     p.add_argument("--window-min", type=float)
@@ -99,6 +101,15 @@ def main() -> None:
     p.add_argument("--test-days", type=int, default=14)
     p.add_argument("--max-false-per-month", type=float, default=1.0)
 
+    p = sub.add_parser("personal")
+    p.add_argument("--since", help='leave out older data, local time "YYYY-MM-DD HH:MM" (bench tests)')
+    p.add_argument("--until", help='leave out newer data, local time "YYYY-MM-DD HH:MM" (demo takes)')
+    p.add_argument("--casas-db", help="open dataset database (supplement), e.g. data/open/casas-aruba.db")
+    p.add_argument("--casas-device", default="casas-aruba")
+    p.add_argument("--open-days", type=float, default=90, help="most recent N days of the open dataset")
+    p.add_argument("--max-checkins", type=float, default=1.0,
+                   help="most check-ins allowed on a normal night when choosing the setting (default 1)")
+
     p = sub.add_parser("casas-trips")
     p.add_argument("file")
     p.add_argument("--activity", default="Bed_to_Toilet")
@@ -129,6 +140,8 @@ def main() -> None:
             a["cooldown_min"] = args.cooldown_min
         if args.answer_timeout:
             cfg["answers"]["timeout_s"] = args.answer_timeout
+        if args.episode_model:
+            a["episode_model_path"] = args.episode_model
 
     stop = threading.Event()
     try:
@@ -173,6 +186,10 @@ def main() -> None:
         elif args.command == "tune":
             from . import tune
             tune.run(cfg, args.casas, args.days, args.test_days, args.max_false_per_month, args.since)
+        elif args.command == "personal":
+            from . import personal
+            personal.run(cfg, args.since, args.until, args.casas_db, args.casas_device, args.open_days,
+                         max_checkins=args.max_checkins)
         elif args.command == "casas-trips":
             from . import casas
             casas.print_trips(args.file, args.activity)

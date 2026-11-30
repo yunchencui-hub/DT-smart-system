@@ -192,3 +192,43 @@ What the tuning taught us:
 - **Robin's own data can't tune anything** (1 held-out night, 77 training windows): every rule setting fires on that night because the PIR saw the bed (section 8). The settings therefore come from the 100 Aruba nights, and our own data is the reason for the placement requirement.
 
 **Deployed (config defaults):** `trip_limit_min: 10.4`, `trip_rule_hours: [1, 5]`, `trip_feature: true`, `contamination: 0.005`. `python -m robin train` uses them; the brain reloads the new model.
+
+## 10. Pivot: a personal episode model, learned from Robin's own data (30 Nov 2026)
+**Why.** The tutor asked where the "smart" part is, beyond a threshold. Section 9 answers honestly: on 100 Aruba nights the trip rule caught 88.5 % and the forest added 0.5 points. On our own data the 10-minute forest had only 151 training rows and caught 0 % of dark wandering. Open data must stay a **supplement**, so the main learner has to learn from Robin's own data.
+
+**What changed (`robin/episodes.py`, `python -m robin personal`):**
+- **Unit of learning = a movement episode** (movements with pauses ≤ 3 min), not a 10-minute slice. Each episode gets: duration, share of it in front of the sensor, new movements/min, light, quiet time before it, and hour. Training and live scoring use the same function (`ongoing_features`).
+- **IsolationForest on night episodes only** (23:00–06:59). Trained on all hours it learned "light is normal" from the daytime and caught at most 12.5 % of lamp-on wandering. Night-only: up to 75 %.
+- **Open data = a capped, shrinking supplement**: Aruba night episodes may make up at most 50 % of the examples, and only while Robin has few nights of its own (`aruba_share`: 50 % before the first own night, 25 % after one, 0 % from night 2 on, because on our 2 nights every Aruba share lowered detection, see below).
+- **An episode is judged only after 3 minutes** (`MIN_EPISODE_MIN`). Found in a demo replay: judged from its first 2-s reading, one movement looks like "30 movements/min" and even a toilet pass got a check-in.
+- **Learning from answers**: a green "I'm fine" after an unusual episode is stored, the forest is refit and saved at once (`learn_normal`, action `learned_normal`).
+- **Brain**: at night the episode model replaces the window forest (`anomaly.night_detector: episodes`); the trip rule is **off** next to it (decided 30 Nov: as a safety net it brings back 4–4.5 check-ins per normal night, see the table below; `anomaly.trip_rule: true` turns it back on; with `night_detector: windows` it runs as before); inactivity and the day stay as before. `start_demo.cmd` gives the brain a fresh copy of the model (`--episode-model models/demo-episodes.joblib`), so a green answer in a demo take never changes Robin's real model.
+
+**How it was tested.** Robin has 2 usable nights (9 and 12 Nov). Each night takes a turn as the unseen night: the models learn from all other data, then the night is replayed minute by minute like the brain does, once as it was (check-ins on a normal night, with the 60-min cooldown) and 40 times with planted wandering (dark, and with the room's evening lamp level). Only alarms that the wandering *caused* count (the same minute without wandering was quiet).
+
+```bash
+python -m robin personal --since "2026-11-08 20:21" --until "2026-11-12 16:57" --casas-db data/open/casas-aruba.db
+```
+
+| design | check-ins on a normal night | dark wandering caught | lamp-on wandering caught | median min to alarm |
+|---|---|---|---|---|
+| old: window forest + rules (deployed until now) | 4.0 | 60 % | 57.5 % | 9.0 |
+| old: trip rule alone | 3.5 | 57.5 % | 57.5 % | 9.0 |
+| new: episode model, all hours | 0.5 | 2.5 % | 2.5 % | 3.3 |
+| **new: episode model, night only, own data only, contamination 0.05 (chosen: ≤ 1 check-in, now deployed)** | **1.0** | **17.5 %** | **70 %** | **6.2** |
+| new: same, 10 % open data | 1.0 | 2.5 % | 10 % | 3.3 |
+| new: same, 25 % open data | 1.0 | 7.5 % | 32.5 % | 20.0 |
+| new: night only, own data only, contamination 0.1 (more sensitive) | 1.5 | 22.5 % | 72.5 % | 5.2 |
+| new: episode model + trip rule | 4.0–4.5 | 57.5–60 % | 57.5–62.5 % | 4.6–8.2 |
+
+Demo replay through the real brain (fresh database, brain clock 03:00, `scratchpad` check): walking non-stop, dark or lamp on → check-in after 3.0 min; a pass every 10 s in the dark → after 8.2 min; one short toilet-like pass → no check-in.
+
+Files: `reports/personal/personal.csv`, `personal.json`, **`episodes.png`** (why: the episodes themselves), **`compare.png`** (the trade-off: the new model is a dial, the old design one fixed point).
+
+**What it taught us (say these before the examiner does):**
+- **Waking her 4 times a night is the old design's real problem.** The PIR sees the bed: she moves every 4–5 minutes all night, so any "moving too long" rule alarms 37–40 % of the night. The new model asks once a night and catches more lamp-on wandering (70 % vs 57.5 %).
+- **Dark wandering in view of the bed can't be told apart from restless sleep with this sensor**: a 39-min restless episode (12 Nov 04:02, 5 % in front of the sensor, 1.3 movements/min, dark) looks like 30 min of wandering (4 %, 0.8/min, dark). No model can learn what the sensor doesn't measure: the fix is the placement (sensor at the door, not seeing the bed), already in the test plan.
+- **Open data has a price as well as a use**: Aruba's hallway sensor saw short, busy trips, so mixed in it makes long, quiet episodes look normal and detection drops at every share (own only 17.5 % / 70 % → 25 % Aruba 7.5 % / 32.5 %). It still helps before Robin has a night of its own (without it there is no model at all), so it fades out by night 2.
+- **Don't judge too early**: the first 2-s reading of a movement makes the rates look extreme, so the model only judges an episode after 3 minutes. This also improved the evaluation (dark 10 % → 17.5 %, lamp-on 57.5 % → 70 % at 1 check-in).
+- **Learning from answers** works mechanically (tested in `tests/test_episodes.py`), but two nights are too few to show a change in check-ins (1 answer learned; next night 1 → 1 check-in; afterwards 20 % dark / 50 % lamp-on wandering still caught).
+- **Two nights is very little.** All numbers above are about 2 nights × 40 planted episodes; more of Robin's own nights would help more than any algorithm change.

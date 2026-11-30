@@ -29,6 +29,11 @@ DEFAULTS: dict[str, Any] = {
         "trip_rule_hours": [1, 5],  # ... only from 01:00 to 05:00 (her core sleep; tune: 0.3 vs 2.7 false nights/month)
         "trip_feature": True,       # the forest also gets the stretch length (tune: catches more at every setting)
         "contamination": 0.005,     # forest: expected share of unusual windows (tune: 0.6 extra false nights/month)
+        # personal episode model (`python -m robin personal`, 30 Nov 2026): learned from Robin's own data
+        "episode_model_path": "models/episodes-{device}.joblib",
+        "episode_gap_s": 180,       # a pause up to 3 min keeps one movement episode
+        "night_detector": "episodes",   # at night: "episodes" (personal model) or "windows" (old 10-min forest)
+        "trip_rule": False,         # also run the trip rule NEXT TO the episode model (off: 4 check-ins/night, reports/personal)
     },
     "weather": {"enabled": False, "poll_every_min": 30, "hot_day_c": 25, "hot_day_reminder_time": "14:00"},
     "offline_alert_min": 5,
@@ -72,6 +77,12 @@ def _file_safe(name: str) -> str:
 def model_file(cfg: dict) -> Path:
     """Where the anomaly model of this device lives ({device} in model_path becomes the device_id)."""
     return resolve(cfg, cfg["anomaly"]["model_path"].replace("{device}", _file_safe(cfg["device_id"])))
+
+
+def episode_model_file(cfg: dict) -> Path:
+    """Where the personal episode model of this device lives (`python -m robin personal` writes it)."""
+    path = cfg["anomaly"].get("episode_model_path", "models/episodes-{device}.joblib")
+    return resolve(cfg, path.replace("{device}", _file_safe(cfg["device_id"])))
 
 
 def report_dir(cfg: dict) -> Path:

@@ -149,8 +149,23 @@ def hour_verdict(stats: dict) -> str:
     coverage_pct (share of the hour that has data, 100 = a message every 2 s), motion_pct, light_pct,
     rssi_median_dbm, offline_msgs, buttons, actions. An hour with no data has messages == 0 and few other keys.
     """
-    # TODO(human)
-    return "OK"
+    if not stats.get("messages"):
+        return "CHECK: no data"
+    reasons = []
+    if stats.get("reboots"):
+        reasons.append(f"robot restarted {stats['reboots']}x")
+    if (stats.get("loss_pct") or 0) > 2:
+        reasons.append(f"lost {stats['loss_pct']}%")
+    if (stats.get("coverage_pct") or 0) < 90:
+        reasons.append(f"data for only {stats.get('coverage_pct', 0)}% of the hour")
+    if (stats.get("interval_max_s") or 0) > 10:
+        reasons.append(f"a gap of {stats['interval_max_s']:.0f} s")
+    if stats.get("offline_msgs"):
+        reasons.append("robot went offline")
+    rssi = stats.get("rssi_median_dbm")
+    if rssi is not None and rssi < -80:
+        reasons.append(f"weak Wi-Fi ({rssi:.0f} dBm)")
+    return "CHECK: " + "; ".join(reasons) if reasons else "OK"
 
 
 def format_hour(s: dict) -> str:
