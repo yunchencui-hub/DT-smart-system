@@ -20,12 +20,17 @@ import numpy as np
 import pandas as pd
 
 FEATURES = ["motion_ratio", "motion_rate", "light", "hour_sin", "hour_cos"]
+TRIP_FEATURES = FEATURES + ["bout_min"]   # + how long the current stretch of movement has lasted
 PUBLISH_S = 2.0      # firmware PUBLISH_MS
 SAMPLE_MS = 100      # firmware SAMPLE_MS
 WARMUP_S = 60        # a PIR gives random output for ~1 minute after power-up
 QUIET_CAP_MIN = 360  # "no movement for 6 hours or more" is all the same to us
+TRIP_LIMIT_MIN = 10.4  # a normal night toilet trip lasts less than this (CASAS Aruba: longest night trip
+                       # 8.7 min x 1.2, chosen by `python -m robin tune`); config: anomaly.trip_limit_min
 
 COLUMNS = ["ts", "boot", "seq", "dev_ms", "n", "pir", "edges", "high_ms", "light", "rssi"]
+DTYPES = {"ts": "float64", "boot": "int64", "seq": "int64", "dev_ms": "int64", "n": "int32", "pir": "int8",
+          "edges": "int32", "high_ms": "int32", "light": "int32", "rssi": "float32"}   # rssi: empty for open data
 
 
 def load_telemetry(conn, device: str, start_ts: float | None = None, end_ts: float | None = None) -> pd.DataFrame:
@@ -37,8 +42,19 @@ def load_telemetry(conn, device: str, start_ts: float | None = None, end_ts: flo
     if end_ts is not None:
         query += " AND ts<=?"
         params.append(end_ts)
-    rows = conn.execute(query + " ORDER BY ts", params).fetchall()
-    return pd.DataFrame([tuple(r) for r in rows], columns=COLUMNS)
+    # Read in chunks into compact number columns: months of open data (millions of rows) would need
+    # several GB as Python tuples, and this laptop also runs the data collector.
+    cursor = conn.execute(query + " ORDER BY ts", params)
+    parts = []
+    while True:
+        chunk = cursor.fetchmany(200_000)
+        if not chunk:
+            break
+        part = pd.DataFrame.from_records([tuple(r) for r in chunk], columns=COLUMNS)
+        parts.append(part.astype(DTYPES))
+    if not parts:
+        return pd.DataFrame(columns=COLUMNS)
+    return pd.concat(parts, ignore_index=True)
 
 
 def clean(df: pd.DataFrame, warmup_s: float = WARMUP_S) -> pd.DataFrame:
@@ -82,10 +98,11 @@ def quiet_minutes(motion_ts: np.ndarray, at_ts: np.ndarray) -> np.ndarray:
     return np.clip(quiet, 0, QUIET_CAP_MIN)
 
 
-def make_windows(df: pd.DataFrame, window_min: float = 10, min_coverage: float = 0.5) -> pd.DataFrame:
+def make_windows(df: pd.DataFrame, window_min: float = 10, min_coverage: float = 0.5,
+                 trip_limit_min: float = TRIP_LIMIT_MIN) -> pd.DataFrame:
     """Groups clean rows into fixed windows. Windows with too little data (gaps) are dropped."""
     window_s = window_min * 60
-    empty = pd.DataFrame(columns=["window_start", "messages", "coverage", "hour", "quiet_min", *FEATURES])
+    empty = pd.DataFrame(columns=["window_start", "messages", "coverage", "hour", "quiet_min", "bout_min", *FEATURES])
     if df.empty:
         return empty
     start = (df["ts"] // window_s) * window_s
@@ -100,14 +117,18 @@ def make_windows(df: pd.DataFrame, window_min: float = 10, min_coverage: float =
     out.index.name = "window_start"
     out = out.reset_index()
     out = _add_features(out, window_s, out["window_start"] + window_s / 2)
-    moving = df[(df["edges"] > 0) | (df["pir"] == 1)]["ts"].to_numpy(dtype=float)
-    out["quiet_min"] = quiet_minutes(np.sort(moving), (out["window_start"] + window_s).to_numpy(dtype=float))
+    moving = np.sort(df[(df["edges"] > 0) | (df["pir"] == 1)]["ts"].to_numpy(dtype=float))
+    ends = (out["window_start"] + window_s).to_numpy(dtype=float)
+    out["quiet_min"] = quiet_minutes(moving, ends)
+    out["bout_min"] = movement_bout_minutes(moving, ends, trip_limit_min * 60)
     out = out[out["coverage"] >= min_coverage].reset_index(drop=True)
     return out if not out.empty else empty
 
 
 def features_for_window(df: pd.DataFrame, end_ts: float, window_min: float, last_motion_ts: float | None = None,
-                        clock_offset_s: float = 0.0, min_coverage: float = 0.5) -> pd.DataFrame | None:
+                        clock_offset_s: float = 0.0, min_coverage: float = 0.5,
+                        recent_motion_ts: np.ndarray | None = None,
+                        trip_limit_min: float = TRIP_LIMIT_MIN) -> pd.DataFrame | None:
     """Live scoring: features of the last `window_min` minutes before end_ts (one row), or None
     when there is not enough data. clock_offset_s shifts the time of day (demo mode only)."""
     window_s = window_min * 60
@@ -125,6 +146,8 @@ def features_for_window(df: pd.DataFrame, end_ts: float, window_min: float, last
     out = _add_features(out, window_s, pd.Series([end_ts - window_s / 2 + clock_offset_s]))
     motion = np.array([] if last_motion_ts is None else [last_motion_ts], dtype=float)
     out["quiet_min"] = quiet_minutes(motion, np.array([end_ts], dtype=float))
+    recent = np.sort(np.asarray(recent_motion_ts if recent_motion_ts is not None else [], dtype=float))
+    out["bout_min"] = movement_bout_minutes(recent, np.array([end_ts], dtype=float), trip_limit_min * 60)
     if out["coverage"].iloc[0] < min_coverage:
         return None
     return out
@@ -153,3 +176,21 @@ def quality_report(raw: pd.DataFrame) -> dict:
         "rssi_median_dbm": float(raw["rssi"].median()) if raw["rssi"].notna().any() else None,
         "span_hours": round(float((raw["ts"].max() - raw["ts"].min()) / 3600), 2),
     }
+
+
+def movement_bout_minutes(motion_ts: np.ndarray, at_ts: np.ndarray, gap_s: float) -> np.ndarray:
+    """How long the current stretch of movement has lasted at each moment in at_ts (minutes).
+
+    A stretch = movements with no pause longer than gap_s between them. With gap_s = a normal toilet
+    trip, a trip (pass, quiet in the bathroom, pass back) stays ONE short stretch, while walking about
+    for half an hour becomes one long stretch. 0 when the last movement is more than gap_s ago.
+    motion_ts must be sorted."""
+    if len(motion_ts) == 0:
+        return np.zeros(len(at_ts))
+    new_stretch = np.concatenate([[True], np.diff(motion_ts) > gap_s])
+    start_idx = np.maximum.accumulate(np.where(new_stretch, np.arange(len(motion_ts)), 0))
+    idx = np.searchsorted(motion_ts, at_ts, side="right") - 1
+    safe = np.clip(idx, 0, None)
+    ongoing = (idx >= 0) & (at_ts - motion_ts[safe] <= gap_s)
+    length = (motion_ts[safe] - motion_ts[start_idx[safe]]) / 60.0
+    return np.where(ongoing, length, 0.0)

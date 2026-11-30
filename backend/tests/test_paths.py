@@ -13,6 +13,11 @@ def test_simulator_reports_go_to_their_own_folder(cfg, tmp_path):
     assert report_dir(cfg) == tmp_path / "reports" / "sim-01"
 
 
+def test_open_dataset_reports_never_overwrite_the_robots_evidence(cfg, tmp_path):
+    cfg["device_id"] = "casas-aruba"
+    assert report_dir(cfg) == tmp_path / "reports" / "casas-aruba"
+
+
 def test_device_id_is_made_safe_for_file_names(cfg):
     cfg["device_id"] = "robin:01*"                                # ':' and '*' are not allowed in Windows file names
     assert model_file(cfg).name == "anomaly-robin_01_.joblib"

@@ -74,24 +74,33 @@ def latency(cfg: dict, count: int = 50, interval: float = 0.5, timeout: float = 
     return result
 
 
-def report(cfg: dict, hours: float = 24) -> dict:
+def _local_ts(text: str) -> float:
+    """'YYYY-MM-DD HH:MM' in the laptop's local time -> Unix time."""
+    return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M"))
+
+
+def report(cfg: dict, hours: float = 24, since_text: str | None = None, until_text: str | None = None) -> dict:
+    """Data quality for the last `hours`, or for a fixed period (since/until, local time), so a night
+    can be read out the next morning: report --since "2026-11-20 23:00" --until "2026-11-21 06:30"."""
     conn = db.connect(resolve(cfg, cfg["database"]))
-    since = time.time() - hours * 3600
-    raw = load_telemetry(conn, cfg["device_id"], since)
+    until = _local_ts(until_text) if until_text else time.time()
+    since = _local_ts(since_text) if since_text else until - hours * 3600
+    raw = load_telemetry(conn, cfg["device_id"], since, until)
     result = quality_report(raw)
     device = cfg["device_id"]
 
     def count(sql: str, *params) -> int:
-        return conn.execute(sql, params).fetchone()[0]
+        return conn.execute(sql + " AND ts>=? AND ts<=?", (*params, since, until)).fetchone()[0]
 
-    result["events"] = count("SELECT COUNT(*) FROM events WHERE device=? AND ts>=?", device, since)
-    result["rejected_messages"] = count("SELECT COUNT(*) FROM rejects WHERE ts>=?", since)
+    result["events"] = count("SELECT COUNT(*) FROM events WHERE device=?", device)
+    result["rejected_messages"] = count("SELECT COUNT(*) FROM rejects WHERE 1=1")
     result["offline_status_msgs"] = count(
-        "SELECT COUNT(*) FROM status WHERE device=? AND value='offline' AND ts>=?", device, since)
-    result["weather_rows"] = count("SELECT COUNT(*) FROM weather WHERE ts>=?", since)
-    result["anomaly_flags"] = count(
-        "SELECT COUNT(*) FROM scores WHERE device=? AND anomaly=1 AND ts>=?", device, since)
-    print(f"Data report for {cfg['device_id']}, last {hours} h")
+        "SELECT COUNT(*) FROM status WHERE device=? AND value='offline'", device)
+    result["weather_rows"] = count("SELECT COUNT(*) FROM weather WHERE 1=1")
+    result["anomaly_flags"] = count("SELECT COUNT(*) FROM scores WHERE device=? AND anomaly=1", device)
+    period = (f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(since))} to "
+              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}")
+    print(f"Data report for {cfg['device_id']}, {period}")
     for k, v in result.items():
         print(f"{k:>22}: {v}")
     return result

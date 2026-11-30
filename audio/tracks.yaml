@@ -1,33 +1,100 @@
 # Everything Robin can say. The brain only uses the NUMBERS; the texts become audio files NN.mp3.
 # Design rule borrowed from Tessa: never give orders. Ask, suggest, and let the person decide.
 #
-# After editing: python audio/make_audio.py --lang en   (or --lang nl)
+# Redesigned on 2026-11-08 from "Robin and Mrs. Jansen: one day, a critique, and a better day" (28 Oct 2026):
+#   - Robin says who it is ("It's Robin") before a check-in, so a voice from a box is never a surprise.
+#   - The medicine question points at the pill organiser, not at her memory ("Is today's box empty?").
+#   - "No" to medicine no longer sounds like a night emergency (track 10 is neutral now).
+#   - Robin never promises something the brain doesn't do. Tracks 1-13 are what the brain uses TODAY.
+#     Tracks 14-26 are the "better day" lines: recorded and ready, and each one's `needs:` says which
+#     brain.py change has to land before it may be played. Don't point the config at them before that.
+#   - The same button sentence everywhere ("Press green for yes, or red for no"): one pattern to learn.
+#
+# Fields:  name = what the line is for;  en / nl = the text;
+#          soft: true = recorded quieter (night lines), everything else is recorded loud;
+#          needs: the brain change a 14-26 line waits for.
+#
+# After editing: python audio/make_audio.py --lang en   (and --lang nl)
 # Then copy audio/<lang>/*.mp3 onto the DFR0534 (it shows up as a USB drive).
 
+# How Robin sounds. make_audio.py reads this block; command-line flags override it.
+#   model: Piper voice (downloaded automatically into audio/voices/, git-ignored)
+#   pitch: 1.0 = the voice as it is; 1.12 is about 2 semitones higher (smaller, cuter robot)
+#   speed: Piper length scale; 1.0 = normal, higher = slower (easier to follow for older people)
+voice:
+  # TODO(human): pick Robin's voice after listening to the audition (model + pitch for en and nl).
+  en: {model: en_GB-cori-high, pitch: 1.12, speed: 1.05}
+  nl: {model: nl_BE-nathalie-medium, pitch: 1.12, speed: 1.05}
+  loud_lufs: -12      # normal lines: denser and louder than plain Piper (-14 LUFS), peaks kept under 0 dBFS
+  soft_lufs: -19      # `soft: true` lines (night): 7 dB quieter, so a voice in a dark room doesn't startle
+
 tracks:
-  1:  {name: hello,        en: "Hello, I'm Robin. I'm here with you.",
-                           nl: "Hallo, ik ben Robin. Ik ben er voor je."}
-  2:  {name: good_morning, en: "Good morning! I hope you slept well.",
-                           nl: "Goedemorgen! Ik hoop dat je lekker hebt geslapen."}
-  3:  {name: medicine,     en: "It's time for your medicine. Have you taken it? Press green for yes, or red for no.",
-                           nl: "Het is tijd voor je medicijnen. Heb je ze ingenomen? Druk op groen voor ja, of op rood voor nee."}
-  4:  {name: water,        en: "Shall we drink a glass of water? Press green for yes, or red for no.",
-                           nl: "Zullen we een glas water drinken? Druk op groen voor ja, of op rood voor nee."}
-  5:  {name: hot_day,      en: "It is a warm day today. A little extra water would be good.",
-                           nl: "Het is warm vandaag. Een beetje extra water drinken is fijn."}
-  6:  {name: lunch,        en: "It's almost lunch time. Shall we make something to eat?",
-                           nl: "Het is bijna tijd voor de lunch. Zullen we iets te eten maken?"}
-  7:  {name: checkin_day,  en: "Today seems a bit different from usual. Are you feeling alright? Press green for yes, or red for no.",
-                           nl: "Vandaag lijkt een beetje anders dan normaal. Gaat het goed met je? Druk op groen voor ja, of op rood voor nee."}
-  8:  {name: checkin_night, en: "It's the middle of the night. Is everything alright? Press green for yes, or red for no.",
-                            nl: "Het is midden in de nacht. Is alles in orde? Druk op groen voor ja, of op rood voor nee."}
-  9:  {name: thanks,       en: "Thank you. I'm glad to hear that.",
-                           nl: "Dank je wel. Fijn om te horen."}
-  10: {name: calling_help, en: "Okay. I will let your family know, so someone can check on you.",
-                           nl: "Oké. Ik laat het je familie weten, zodat er iemand naar je kan kijken."}
-  11: {name: repeat,       en: "Sorry, I didn't catch that. Let me ask again.",
-                           nl: "Sorry, dat heb ik niet gezien. Ik vraag het nog een keer."}
-  12: {name: good_night,   en: "It's getting late. Sleep well, and see you tomorrow.",
-                           nl: "Het wordt laat. Slaap lekker, en tot morgen."}
-  13: {name: maybe_later,  en: "Alright, maybe a little later then.",
-                           nl: "Goed, misschien straks dan."}
+  # ---------------------------------------------------------------- used by the brain today
+  1:  {name: hello,         en: "Hi! It's me, Robin. I'm right here with you!",
+                            nl: "Hoi! Ik ben het, Robin. Ik ben hier bij je!"}
+  2:  {name: good_morning,  en: "Good morning! It's Robin. I hope you slept well!",
+                            nl: "Goedemorgen! Met Robin. Ik hoop dat je lekker hebt geslapen!"}
+  3:  {name: medicine,      en: "It's medicine time! Have a look at today's morning box. Is it empty? Press green for yes, or red for no.",
+                            nl: "Het is tijd voor je medicijnen! Kijk even in het ochtendvakje van vandaag. Is het leeg? Druk op groen voor ja, of op rood voor nee."}
+  4:  {name: water,         en: "Shall we have a nice glass of water? Press green for yes, or red for no.",
+                            nl: "Zullen we een lekker glas water drinken? Druk op groen voor ja, of op rood voor nee."}
+  5:  {name: hot_day,       en: "It's a warm day today! A little extra water would be lovely.",
+                            nl: "Het is warm vandaag! Een beetje extra water drinken is fijn."}
+  6:  {name: lunch,         en: "It's almost lunch time! Shall we make something tasty to eat?",
+                            nl: "Het is bijna lunchtijd! Zullen we iets lekkers te eten maken?"}
+  7:  {name: checkin_day,   en: "It's Robin. Today feels a bit different from usual. Are you feeling alright? Press green for yes, or red for no.",
+                            nl: "Met Robin. Vandaag is een beetje anders dan normaal. Gaat het goed met je? Druk op groen voor ja, of op rood voor nee."}
+  8:  {name: checkin_night, soft: true,
+                            en: "It's Robin. It's the middle of the night. Is everything alright? Press green for yes, or red for no.",
+                            nl: "Met Robin. Het is midden in de nacht. Is alles in orde? Druk op groen voor ja, of op rood voor nee."}
+  9:  {name: thanks,        en: "Thank you! I'm so glad to hear that.",
+                            nl: "Dank je wel! Wat fijn om te horen."}
+  10: {name: calling_help,  en: "Okay. I'm letting your family know right now.",
+                            nl: "Oké. Ik laat het je familie nu meteen weten."}
+  11: {name: repeat,        en: "Oops, I didn't catch that. Let me ask again!",
+                            nl: "Oei, dat heb ik niet gezien. Ik vraag het nog een keer!"}
+  12: {name: good_night,    en: "It's getting late. Sleep well, and see you tomorrow!",
+                            nl: "Het wordt laat. Slaap lekker, en tot morgen!"}
+  13: {name: no_problem,    en: "Okay, no problem!",
+                            nl: "Oké, geen probleem!"}
+
+  # ---------------------------------------------------------------- the better day: ready, NOT wired yet
+  14: {name: medicine_call, needs: "require_presence: false per reminder + a second call at 08:45",
+                            en: "It's time for your medicine! I'm in the living room.",
+                            nl: "Het is tijd voor je medicijnen! Ik ben in de woonkamer."}
+  15: {name: medicine_box,  needs: "a per-reminder answer timeout (10 minutes)",
+                            en: "Let's look at today's morning box. If there are still pills in it, shall we take them now? Press green when you've taken them.",
+                            nl: "Laten we even in het ochtendvakje van vandaag kijken. Zitten er nog pillen in, zullen we ze dan nu innemen? Druk op groen als je ze hebt ingenomen."}
+  16: {name: medicine_again, needs: "re-ask once, 20 minutes after a red or no answer",
+                            en: "Shall we take your medicine now? Press green when you've taken them.",
+                            nl: "Zullen we je medicijnen nu innemen? Druk op groen als je ze hebt ingenomen."}
+  17: {name: ask_in_30_min, needs: "_answered re-queues a non-urgent reminder in 30 minutes, once",
+                            en: "Alright, I'll ask again in half an hour!",
+                            nl: "Goed, dan vraag ik het over een half uurtje nog een keer!"}
+  18: {name: ask_in_20_min, needs: "the medicine re-ask (see 16)",
+                            en: "Okay, not now. I'll ask again in twenty minutes.",
+                            nl: "Oké, nu even niet. Over twintig minuten vraag ik het nog een keer."}
+  19: {name: bedtime,       needs: "the late-evening rule (light on and moving 45+ minutes after her usual dark time)",
+                            en: "It's getting late. Would you like to go to bed soon? Press green for yes, or red for no.",
+                            nl: "Het wordt al laat. Wil je zo naar bed gaan? Druk op groen voor ja, of op rood voor nee."}
+  20: {name: sleep_well,    soft: true, needs: "the late-evening rule (green answer)",
+                            en: "Sleep well!",
+                            nl: "Slaap lekker!"}
+  21: {name: enjoy_evening, needs: "the late-evening rule (red answer)",
+                            en: "Alright, enjoy your evening!",
+                            nl: "Goed, geniet nog van je avond!"}
+  22: {name: night_soft,    soft: true, needs: "the night-trip rule (she didn't come back within her trip time)",
+                            en: "It's Robin. Is everything alright? Press green for yes, or red for no.",
+                            nl: "Met Robin. Is alles in orde? Druk op groen voor ja, of op rood voor nee."}
+  23: {name: night_louder,  needs: "the night-trip rule (second, louder ask)",
+                            en: "It's Robin! Is everything alright? Press green for yes, or red for no.",
+                            nl: "Met Robin! Is alles in orde? Druk op groen voor ja, of op rood voor nee."}
+  24: {name: family_coming, needs: "ntfy action buttons + the brain listening on a reply topic ('I'm coming')",
+                            en: "Your family has seen my message. Someone is coming to check on you.",
+                            nl: "Je familie heeft mijn bericht gezien. Er komt iemand bij je kijken."}
+  25: {name: family_calling, needs: "ntfy action buttons + the brain listening on a reply topic ('I'll call')",
+                            en: "Your family has seen my message. They will call you soon.",
+                            nl: "Je familie heeft mijn bericht gezien. Ze bellen je zo."}
+  26: {name: thanks_night,  soft: true, needs: "_answered picks a quiet reply at night",
+                            en: "Thank you. I'm glad.",
+                            nl: "Dank je wel. Fijn."}

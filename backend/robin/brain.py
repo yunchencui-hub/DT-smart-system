@@ -19,13 +19,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import db
-from .config import model_file, resolve
+from .config import episode_model_file, model_file, resolve
+from .episodes import EpisodeModel, ongoing_features
 from .model import AnomalyModel
 from .processing import clean, features_for_window, load_telemetry
 
 log = logging.getLogger(__name__)
 
-TRACK_THANKS, TRACK_CALLING_HELP, TRACK_REPEAT, TRACK_MAYBE_LATER = 9, 10, 11, 13
+TRACK_THANKS, TRACK_CALLING_HELP, TRACK_REPEAT, TRACK_NO_PROBLEM = 9, 10, 11, 13
 TRACK_CHECKIN_DAY, TRACK_CHECKIN_NIGHT, TRACK_HOT_DAY = 7, 8, 5
 
 
@@ -45,6 +46,22 @@ def load_model_for(cfg: dict, path: Path) -> AnomalyModel | None:
     return model
 
 
+def load_episode_model_for(cfg: dict, path: Path) -> EpisodeModel | None:
+    """The personal episode model at `path`, or None if missing, unreadable or from another device."""
+    if not path.exists():
+        return None
+    try:
+        model = EpisodeModel.load(path)
+    except Exception as exc:              # e.g. copied in half-way: the next check tries again
+        log.warning("could not load %s (%s)", path, exc)
+        return None
+    trained_on, device = model.meta.get("device"), cfg["device_id"]
+    if trained_on and trained_on != device:
+        log.warning("Ignoring the episode model at %s: trained on '%s', but this is '%s'.", path, trained_on, device)
+        return None
+    return model
+
+
 @dataclass
 class Conversation:
     name: str
@@ -59,6 +76,7 @@ class Conversation:
     asked_at: float = 0.0
     repeats_left: int = 1
     next_at: float = 0.0
+    episode: dict | None = None      # the movement episode that made Robin ask (learned from on "yes")
 
 
 def _parse_hhmm(text: str) -> tuple[int, int]:
@@ -83,6 +101,9 @@ class Brain:
         self.face_after: float | None = None     # restore the resting face after the last sentence
         self.model_path = model_file(cfg)
         self.model_mtime = self.model_path.stat().st_mtime if self.model_path.exists() else None
+        self.episode_path = episode_model_file(cfg)
+        self.episode_model: EpisodeModel | None = None
+        self.episode_mtime: float | None = None
         self.durations = self._load_durations()
 
     # ------------------------------------------------------------------ helpers
@@ -158,6 +179,8 @@ class Brain:
 
     # ------------------------------------------------------------------ 5. weather context
     def _weather(self, now: float) -> None:
+        if not self.cfg["weather"].get("enabled", False):
+            return
         row = db.latest_weather(self.conn)
         today = self.local(now).strftime("%Y-%m-%d")
         if row is None or row["temp_max_c"] is None or ("weather", today) in self.fired:
@@ -177,37 +200,102 @@ class Brain:
             return
         self.last_anomaly_check = now
         self._reload_model_if_retrained()
-        if self.model is None or not self.robot_online(now):
+        self._reload_episode_model()
+        night = self.is_night(now)
+        # At night the personal episode model replaces the old 10-minute forest (pivot of 30 Nov 2026)
+        use_episodes = (night and self.episode_model is not None
+                        and a.get("night_detector", "episodes") == "episodes")
+        if (self.model is None and not use_episodes) or not self.robot_online(now):
             return
         window_min = a["window_min"]
-        rows = clean(load_telemetry(self.conn, self.device, now - window_min * 60 - 5, now))
+        history_s = 3 * 3600 if use_episodes else window_min * 60 + 5   # an episode can have started long ago
+        rows = clean(load_telemetry(self.conn, self.device, now - history_s, now))
+        trip_limit = getattr(self.model, "trip_limit_min", None) or float(a.get("trip_limit_min", 10.4))
+        recent = db.motion_ts_since(self.conn, self.device, now - 3 * 3600)   # for the night trip rule
         feats = features_for_window(rows, now, window_min, db.last_motion_ts(self.conn, self.device),
-                                    clock_offset_s=self.offset)
+                                    clock_offset_s=self.offset, recent_motion_ts=recent,
+                                    trip_limit_min=trip_limit)
         if feats is None:
             return  # not enough data (robot offline or just booted); the health check covers that
         row = feats.iloc[0]
-        score = float(self.model.score(feats)[0])
-        inactive = bool(self.model.inactive(feats)[0])
-        anomaly = score < 0 or inactive
-        features = {k: round(float(row[k]), 4) for k in ("motion_ratio", "motion_rate", "light", "quiet_min", "hour")}
+        score = float(self.model.score(feats)[0]) if self.model is not None else math.nan
+        inactive = bool(self.model.inactive(feats)[0]) if self.model is not None else False
+        # The trip rule belongs to the old window design; next to the episode model it runs only if asked for.
+        wandering = (not use_episodes or bool(a.get("trip_rule", False))) and self._trip_rule(row, trip_limit)
+        forest_unusual = score < 0 and not use_episodes
+        episode, episode_score, episode_unusual = None, math.nan, False
+        if use_episodes:
+            ef = ongoing_features(rows, [now], self.episode_model.gap_s, clock_offset_s=self.offset)
+            episode_score = float(self.episode_model.score(ef)[0])
+            episode_unusual = bool(self.episode_model.unusual(ef)[0])
+            if bool(ef["ongoing"].iloc[0]):
+                episode = {k: float(ef.iloc[0][k]) for k in self.episode_model.features}
+        anomaly = forest_unusual or inactive or wandering or episode_unusual
+        features = {k: round(float(row[k]), 4)
+                    for k in ("motion_ratio", "motion_rate", "light", "quiet_min", "bout_min", "hour")}
+        if use_episodes:
+            features["episode_score"] = None if math.isnan(episode_score) else round(episode_score, 4)
+            features["episode_min"] = round(episode["duration_min"], 2) if episode else 0.0
         db.insert_score(self.conn, self.device, now, window_min, score, inactive, anomaly, features)
-        log.info("check %02d:%02d  score %+.3f%s  movement %.0f%%  light %.0f%%  quiet %.0f min",
-                 self.local(now).hour, self.local(now).minute, score, "  INACTIVE" if inactive else "",
-                 row["motion_ratio"] * 100, row["light"], row["quiet_min"])
+        log.info("check %02d:%02d  %s%s%s  movement %.0f%%  light %.0f%%  quiet %.0f min  moving %.0f min",
+                 self.local(now).hour, self.local(now).minute,
+                 (f"episode {episode_score:+.3f}" if episode else "no episode") if use_episodes else f"score {score:+.3f}",
+                 "  INACTIVE" if inactive else "",
+                 ("  UNUSUAL EPISODE" if episode_unusual else "") + ("  WANDERING?" if wandering else ""),
+                 row["motion_ratio"] * 100, row["light"], row["quiet_min"], row["bout_min"])
         if not anomaly:
             return
         busy = self.active is not None and self.active.kind == "checkin"
         if busy or now - self.last_checkin < a["cooldown_min"] * 60:
             return
         self.last_checkin = now
-        night = self.is_night(now)
-        explanation = self.model.explain(row)
-        self.log("anomaly", {"score": round(score, 3), "inactive": inactive, "why": explanation}, now)
+        if episode_unusual:
+            explanation = self.episode_model.explain(episode)
+        elif self.model is not None:
+            explanation = self.model.explain(row)
+        else:
+            explanation = f"moving for {row['bout_min']:.0f} min (a normal night trip is under {trip_limit:.0f} min)"
+        self.log("anomaly", {"score": None if math.isnan(score) else round(score, 3), "inactive": inactive,
+                             "wandering": wandering, "unusual_episode": episode_unusual,
+                             "episode_score": None if math.isnan(episode_score) else round(episode_score, 3),
+                             "why": explanation}, now)
         self.queue.insert(0, Conversation(
             name="night check-in" if night else "check-in", kind="checkin",
             track=TRACK_CHECKIN_NIGHT if night else TRACK_CHECKIN_DAY, ask=True, alert_on_no=True,
             require_presence=False, deadline=now + 600, detail=explanation,
-            repeats_left=int(self.cfg["answers"]["repeats"])))
+            repeats_left=int(self.cfg["answers"]["repeats"]),
+            episode=episode if episode_unusual else None))
+
+    def _trip_rule(self, row, trip_limit: float) -> bool:
+        """Safety net: in her core sleep hours, moving for longer than a normal toilet trip."""
+        start, end = getattr(self.model, "trip_hours", None) or tuple(self.cfg["anomaly"].get("trip_rule_hours", [1, 5]))
+        return int(row["hour"]) in range(start, end) and float(row["bout_min"]) > trip_limit
+
+    def _reload_episode_model(self) -> None:
+        if not self.episode_path.exists():
+            return
+        mtime = self.episode_path.stat().st_mtime
+        if mtime == self.episode_mtime:
+            return
+        self.episode_mtime = mtime          # also for a refused file: warn once, not every check
+        model = load_episode_model_for(self.cfg, self.episode_path)
+        if model is not None:
+            self.episode_model = model
+            log.info("loaded personal episode model %s (%s)", self.episode_path, model.meta)
+
+    def _learn_from_yes(self, c: Conversation, now: float) -> None:
+        """She said she is fine: this kind of episode is normal for her. Refit now, keep it for next time."""
+        if c.episode is None or self.episode_model is None:
+            return
+        self.episode_model.learn_normal(c.episode)
+        try:
+            self.episode_model.save(self.episode_path)
+            self.episode_mtime = self.episode_path.stat().st_mtime   # our own save is not a "retrain"
+        except OSError as exc:
+            log.warning("learned from the answer, but could not save %s (%s)", self.episode_path, exc)
+        self.log("learned_normal", {"episode": {k: round(v, 3) for k, v in c.episode.items()},
+                                    "feedback_episodes": self.episode_model.meta.get("feedback_episodes")}, now)
+        log.info("learned: an episode like this (%.0f min) is normal for her", c.episode["duration_min"])
 
     def _reload_model_if_retrained(self) -> None:
         if not self.model_path.exists():
@@ -273,6 +361,7 @@ class Brain:
 
     def _answered(self, c: Conversation, now: float, value: str) -> None:
         if value == "yes":
+            self._learn_from_yes(c, now)
             self.say(TRACK_THANKS)
             self._finish(c, now, "yes", "info", f"'{c.name}': answered YES.", after_track=TRACK_THANKS)
         elif c.alert_on_no:
@@ -280,9 +369,9 @@ class Brain:
             self._finish(c, now, "no", "alert", f"'{c.name}': answered NO. {c.detail}".strip(),
                          after_track=TRACK_CALLING_HELP)
         else:
-            self.say(TRACK_MAYBE_LATER)
+            self.say(TRACK_NO_PROBLEM)
             self._finish(c, now, "no", "info", f"'{c.name}': answered no (not urgent).",
-                         after_track=TRACK_MAYBE_LATER)
+                         after_track=TRACK_NO_PROBLEM)
 
     def _finish(self, c: Conversation, now: float, outcome: str, level: str | None, message: str,
                 after_track: int | None = None) -> None:

@@ -31,10 +31,11 @@
   #include <WiFiNINA.h>
   #define HAS_MATRIX 0
 #endif
+#include <EEPROM.h>
 #include "voice.h"
 #include "face.h"
 
-#define FIRMWARE_VERSION "1.0.1"  // 1.0.1: voice.h asks for "/01*MP3" (the module ignores "/01*")
+#define FIRMWARE_VERSION "1.0.3"  // 1.0.3: boot id = EEPROM counter (a random id repeated, so the backend dropped every message). 1.0.2: waits up to 15 s for an IP (phone hotspots are slow). 1.0.1: voice.h asks for "/01*MP3" (the module ignores "/01*")
 
 // ---------- Pins ----------
 const uint8_t PIN_LIGHT   = A0;  // LDR voltage divider: brighter room -> higher value
@@ -49,9 +50,10 @@ const unsigned long PUBLISH_MS       = 2000;  // telemetry period
 const int           PIR_THRESHOLD    = 400;   // 0-1023: PIR HIGH (3.3 V) reads ~675, LOW ~0
 const unsigned long DEBOUNCE_MS      = 40;    // button contacts bounce for a few ms
 const unsigned long RECONNECT_MS     = 5000;  // wait between reconnect attempts
+const unsigned long DHCP_WAIT_MS     = 15000; // after joining WiFi, wait this long for an IP address
 const unsigned long LINK_CHECK_MS    = 1000;  // how often we ask "are we still online?"
 const unsigned long KEEPALIVE_MS     = 15000; // broker declares us dead after ~1.5x this
-const uint8_t       DEFAULT_VOLUME   = 20;    // 0-30; keep <= 22 so the small 2 W speaker doesn't distort
+const uint8_t       DEFAULT_VOLUME   = 30;    // 0-30, max. Pops/crackle or resets while talking? Go lower (docs/04: <= 22)
 
 // ---------- Objects ----------
 WiFiClient wifiClient;
@@ -62,7 +64,7 @@ ArduinoLEDMatrix matrix;
 #endif
 
 String topicTelemetry, topicEvent, topicStatus, topicCmd, topicPong;
-unsigned long bootId;                // random number per power-up: lets the backend spot reboots
+unsigned long bootId;                // new number per power-up (EEPROM counter, see nextBootId)
 
 // ---------- Connection state ----------
 const bool NETWORK_ENABLED = strlen(SECRET_WIFI_SSID) > 0;  // "" = offline test mode
@@ -115,6 +117,24 @@ uint8_t queueHead = 0, queueCount = 0;
 unsigned long eventSeq = 0;
 
 // =====================================================================================
+// Boot id = a counter in EEPROM, +1 on every power-up, so it never repeats. It used to be
+// random(1, 1000000) seeded with analogRead(A2) ^ micros(), but micros() is almost the same on
+// every start and a floating pin gives few values: on 29 Nov 2026 id 323171 (first used on 28 Oct)
+// came back and the backend's UNIQUE(device, boot, seq) dropped every message as a duplicate.
+// The counter starts above 1,000,000, so it can't equal an old random id already in the database.
+// (Defined here, below the structs: the IDE puts its auto-prototypes before the FIRST function.)
+const int BOOT_COUNTER_ADDR = 0;
+const unsigned long BOOT_COUNTER_START = 1000000UL;
+
+unsigned long nextBootId() {
+  unsigned long n;
+  EEPROM.get(BOOT_COUNTER_ADDR, n);
+  if (n < BOOT_COUNTER_START || n == 0xFFFFFFFFUL) n = BOOT_COUNTER_START;  // first run / erased EEPROM
+  n++;
+  EEPROM.put(BOOT_COUNTER_ADDR, n);   // one write per power-up: far below the flash's wear limit
+  return n;
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -123,8 +143,9 @@ void setup() {
   pinMode(PIN_BTN_YES, INPUT_PULLUP);
   pinMode(PIN_BTN_NO, INPUT_PULLUP);
 
-  randomSeed(analogRead(A2) ^ micros());
-  bootId = random(1, 1000000);
+  randomSeed(analogRead(A2) ^ micros());   // still used for the face's blink timing
+  bootId = nextBootId();
+  Serial.print(F("[boot] id ")); Serial.println(bootId);
 
   String base = String("robin/") + SECRET_DEVICE_ID;
   topicTelemetry = base + "/telemetry";
@@ -201,14 +222,21 @@ void keepConnected(unsigned long now) {
       return;
     }
 
-    // Connected is not enough: right after joining, the board can still report 0.0.0.0
-    // (no address from the router yet), and then MQTT can't connect. Try again later.
+    // Connected is not enough: right after joining, the board still has 0.0.0.0 until the
+    // router (or phone hotspot, which can be slow) hands out an address (DHCP). So WAIT for it,
+    // instead of giving up at once (1.0.1 gave up at once and looped forever on a phone hotspot).
     IPAddress ip = WiFi.localIP();
+    start = millis();
+    while (ip == IPAddress(0, 0, 0, 0) && millis() - start < DHCP_WAIT_MS) {
+      delay(250);
+      ip = WiFi.localIP();
+    }
     Serial.print(F("[wifi] connected, IP "));
     Serial.println(ip);
     if (ip == IPAddress(0, 0, 0, 0)) {
-      Serial.println(F("[wifi] no valid IP, will retry"));
+      Serial.println(F("[wifi] no address from the router/hotspot after 15 s, resetting WiFi, will retry"));
       WiFi.disconnect();
+      WiFi.end();   // a clean restart of the WiFi chip; a plain disconnect could leave it stuck at 0.0.0.0
       return;
     }
   }

@@ -43,6 +43,9 @@ class StubModel:
     def inactive(self, feats):
         return np.array([self._inactive])
 
+    def wandering(self, feats):
+        return np.array([False])
+
     def explain(self, row):
         return "stub explanation"
 
@@ -220,3 +223,47 @@ def test_half_written_model_file_is_retried_not_fatal(cfg, conn):
     os.utime(path, (later, later))                      # same mtime as the broken attempt: still retried
     b._reload_model_if_retrained()
     assert b.model is not None
+
+
+NIGHT = datetime(2026, 10, 2, 3, 30).timestamp()   # 03:30 local
+
+
+def night_minutes(conn, minutes, moving_at):
+    """`minutes` of telemetry ending at NIGHT; a movement row at each minute in moving_at (minutes before NIGHT)."""
+    moving_rows = {int(m * 30) for m in moving_at}                 # 30 rows per minute
+    for i in range(int(minutes * 30)):
+        before = int(minutes * 30) - i
+        moving = before in moving_rows
+        db.insert_telemetry(conn, "robin-test", NIGHT - before * 2,
+                            telemetry(i, pir=int(moving), edges=int(moving), high_ms=1500 if moving else 0, light=5))
+
+
+def night_brain(cfg, conn):
+    cfg["reminders"] = []
+    brain = Brain(cfg, conn, FakeRobot(), FakeNotifier())
+    brain.model = AnomalyModel("iforest").fit(normal_days(), trip_limit_min=8.9)
+    return brain
+
+
+def scored_features(conn):
+    import json
+    return json.loads(conn.execute("SELECT features FROM scores ORDER BY id DESC").fetchone()[0])
+
+
+def test_walking_about_at_night_for_25_minutes_is_flagged_as_wandering(cfg, conn):
+    night_minutes(conn, 30, moving_at=[m / 2 for m in range(1, 51)])   # a movement every 30 s for 25 min
+    brain = night_brain(cfg, conn)
+    brain.tick(NIGHT)
+    assert scored_features(conn)["bout_min"] > 20
+    detail = conn.execute("SELECT detail FROM actions WHERE kind='anomaly'").fetchone()[0]
+    assert '"wandering": true' in detail and "normal night trip" in detail
+    assert brain.robot.sent[-1].startswith("ask")                        # the night check-in
+
+
+def test_a_toilet_trip_at_night_is_not_wandering(cfg, conn):
+    night_minutes(conn, 30, moving_at=[12, 11.5, 8.5, 8])              # pass, 3 min quiet, pass back
+    brain = night_brain(cfg, conn)
+    brain.tick(NIGHT)
+    features = scored_features(conn)
+    assert 3 <= features["bout_min"] <= 5 or features["bout_min"] == 0
+    assert not brain.model.wandering(__import__("pandas").DataFrame([{"hour": 3, "bout_min": features["bout_min"]}]))[0]
