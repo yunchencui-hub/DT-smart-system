@@ -6,10 +6,12 @@ Everything stored is also written to the plain-text logbook (data/logbook/<devic
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
 import time
+from pathlib import Path
 
 from . import db, weather
 from .config import resolve
@@ -19,9 +21,12 @@ from .mqtt_link import connect, make_client
 log = logging.getLogger(__name__)
 
 
-def db_event_ts(now: float, data: dict) -> float:
-    """When the event really happened (events wait in the robot's queue while it is offline)."""
-    return now - max(0, int(data.get("age_ms", 0))) / 1000.0
+def session_id(db_path: str) -> str:
+    """Fixed MQTT client id for ingest, one per database. The broker keeps a persistent session per
+    client id, so the same database always gets back the button presses that waited for it, and a
+    second `robin run` on ANOTHER database (the demo) never takes over the real collector's session."""
+    digest = hashlib.sha1(str(Path(db_path).resolve()).lower().encode()).hexdigest()[:8]
+    return f"robin-ingest-{digest}"
 
 
 def handle_message(conn, topic: str, payload: bytes, now: float | None = None, logbooks=None) -> str:
@@ -52,7 +57,7 @@ def handle_message(conn, topic: str, payload: bytes, now: float | None = None, l
             if kind == "telemetry":
                 book.telemetry(now, data)
             else:
-                book.event(str(data["type"]), str(data.get("value", "")), db_event_ts(now, data))
+                book.event(str(data["type"]), str(data.get("value", "")), db.event_time(conn, device, now, data))
         return kind if stored else "duplicate"
     except (json.JSONDecodeError, db.ValidationError) as exc:
         db.insert_reject(conn, now, topic, text, str(exc))
@@ -79,7 +84,11 @@ def run(cfg: dict, stop: threading.Event | None = None) -> None:
     hour_start = time.time() // 3600 * 3600     # the first hour line covers the hour we started in
 
     def on_connect(client, userdata, flags, reason_code, properties):
-        log.info("ingest connected (%s), subscribing to robin/+/#", reason_code)
+        # session_present: the broker still had our session, so events that waited for us follow now
+        resumed = "resumed session, waiting events follow" if flags.session_present else "new session"
+        log.info("ingest connected (%s, %s), subscribing to robin/+/#", reason_code, resumed)
+        # telemetry QoS 0: not kept while we are away (the next reading comes 2 s later anyway);
+        # events + status QoS 1: kept by the broker in our persistent session
         client.subscribe([("robin/+/telemetry", 0), ("robin/+/event", 1), ("robin/+/status", 1)])
 
     def on_message(client, userdata, msg):
@@ -90,7 +99,7 @@ def run(cfg: dict, stop: threading.Event | None = None) -> None:
         elif result == "status":
             log.info("status %s: %s", msg.topic, msg.payload.decode(errors="replace"))
 
-    client = make_client(cfg, "ingest")
+    client = make_client(cfg, "ingest", client_id=session_id(db_path))
     client.on_connect = on_connect
     client.on_message = on_message
     connect(client, cfg)

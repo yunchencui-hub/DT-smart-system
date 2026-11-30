@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS events (
     id       INTEGER PRIMARY KEY,
     device   TEXT    NOT NULL,
     ts       REAL    NOT NULL,          -- received
-    ts_event REAL    NOT NULL,          -- when it really happened (ts - age_ms)
+    ts_event REAL    NOT NULL,          -- when it really happened (see event_time)
     boot     INTEGER NOT NULL,
     eseq     INTEGER NOT NULL,
     type     TEXT    NOT NULL,          -- button | boot
@@ -106,11 +106,51 @@ def insert_telemetry(conn: sqlite3.Connection, device: str, ts: float, p: dict) 
     return cur.rowcount == 1
 
 
+def clock_offset(conn: sqlite3.Connection, device: str, boot: int, before_ts: float) -> float | None:
+    """Laptop time minus robot uptime (s) for this power-up, from the last telemetry rows we received.
+    robot uptime ms  +  offset  =  laptop time. Each row's (ts - dev_ms) is the true offset plus that
+    message's network delay, so the SMALLEST of the last 30 (one minute) is the best estimate.
+    None when this boot has sent no telemetry yet."""
+    row = conn.execute(
+        "SELECT MIN(ts - dev_ms / 1000.0) FROM (SELECT ts, dev_ms FROM telemetry"
+        " WHERE device=? AND boot=? AND ts<=? ORDER BY ts DESC LIMIT 30)", (device, boot, before_ts),
+    ).fetchone()
+    return row[0]
+
+
+def choose_event_time(received_ts: float, age_ms: int, ms: int | None, offset: float | None) -> float:
+    """When did the button press REALLY happen? Two clues:
+        A = received_ts - age_ms / 1000   the robot's own "it happened age_ms ago" at the moment it SENT.
+                                          Right after a robot-offline queue, but too LATE when the broker
+                                          held the message for an ingest that was down (age_ms stops
+                                          counting once the message leaves the robot).
+        B = offset + ms / 1000            the robot's uptime clock at the press, moved to laptop time
+                                          with the offset learned from telemetry. Survives any queue,
+                                          but needs offset + ms (None when missing), and the robot's
+                                          clock drifts a little over hours.
+    """
+    late = received_ts - max(0, age_ms) / 1000.0          # clue A
+    if ms is None or offset is None:
+        return late
+    # Both clues can only run LATE (network delay, a broker queue), never really early: the offset is
+    # the smallest delay seen in the last minute, and the press is at most ~2 s after those readings,
+    # so clock drift is far below a second. Hence the EARLIER clue is the better guess.
+    return min(late, offset + ms / 1000.0)              # clue B
+
+
+def event_time(conn: sqlite3.Connection, device: str, ts: float, p: dict) -> float:
+    """ts_event for an event payload received at laptop time ts."""
+    ms = p.get("ms")
+    ms = int(ms) if isinstance(ms, (int, float)) and ms >= 0 else None
+    offset = clock_offset(conn, device, p["boot"], ts) if ms is not None else None
+    return choose_event_time(ts, int(p.get("age_ms", 0)), ms, offset)
+
+
 def insert_event(conn: sqlite3.Connection, device: str, ts: float, p: dict) -> bool:
     for k in ("boot", "eseq", "type"):
         if k not in p:
             raise ValidationError(f"missing field {k}")
-    ts_event = ts - max(0, int(p.get("age_ms", 0))) / 1000.0
+    ts_event = event_time(conn, device, ts, p)
     cur = conn.execute(
         "INSERT OR IGNORE INTO events (device, ts, ts_event, boot, eseq, type, value) VALUES (?,?,?,?,?,?,?)",
         (device, ts, ts_event, p["boot"], p["eseq"], str(p["type"]), str(p.get("value", ""))),

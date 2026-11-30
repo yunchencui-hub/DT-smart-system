@@ -81,7 +81,9 @@ def test_unplug_and_replug_are_written_down(conn, tmp_path):
     send("telemetry", json.dumps(telemetry(1)).encode(), T0)
     send("telemetry", json.dumps(telemetry(2)).encode(), T0 + 2)
     send("status", b"offline", T0 + 20)                                     # USB pulled out
-    send("telemetry", json.dumps(telemetry(0, boot=9)).encode(), T0 + 300)  # plugged in again
+    # plugged in again: first reading at robot uptime 4 s (matches the boot event's own clock below,
+    # which ingest now uses to date events)
+    send("telemetry", json.dumps(telemetry(0, boot=9, ms=4000)).encode(), T0 + 300)
     send("event", json.dumps({"boot": 9, "eseq": 0, "ms": 3000, "age_ms": 2000, "type": "boot",
                               "value": "1.0.1"}).encode(), T0 + 301)
     send("status", b"online", T0 + 301)

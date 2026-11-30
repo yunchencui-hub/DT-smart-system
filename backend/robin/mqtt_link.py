@@ -9,10 +9,15 @@ import paho.mqtt.client as mqtt
 log = logging.getLogger(__name__)
 
 
-def make_client(cfg: dict, role: str) -> mqtt.Client:
+def make_client(cfg: dict, role: str, client_id: str | None = None) -> mqtt.Client:
+    """client_id=None: a random id and a clean session (the broker forgets us when we disconnect).
+    A fixed client_id: a PERSISTENT session. The broker remembers our subscriptions and keeps the
+    QoS 1 messages that arrive while we are away, and hands them over when we connect again with
+    the same id. Ingest uses this, so a button press sent while ingest is down is not lost."""
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
-        client_id=f"robin-{role}-{uuid.uuid4().hex[:6]}",
+        client_id=client_id or f"robin-{role}-{uuid.uuid4().hex[:6]}",
+        clean_session=client_id is None,
     )
     if cfg["mqtt"].get("username"):
         client.username_pw_set(cfg["mqtt"]["username"], cfg["mqtt"].get("password") or None)
